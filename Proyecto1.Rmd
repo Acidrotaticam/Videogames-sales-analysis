@@ -1,0 +1,482 @@
+---
+title: "Análisis de Ventas de Videojuegos"
+author: "Nahuel Torres"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+    df_print: paged
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 6
+)
+```
+
+---
+
+## Introducción
+
+Este es mi primer proyecto de portfolio. Simula el proceso analítico que seguiría
+para analizar un dataset de mercado de videojuegos, con el objetivo final de
+**predecir el éxito comercial** de un juego usando modelos de Machine Learning.
+
+El flujo del análisis se irá detallando a medida que el documento avance, cabe 
+destacar que es un proyecto básico de muestra de habilidades en R así que tanto
+el modelo como el código no están pensados para ser utilizados o replicados
+en análisis reales.
+
+El presente es un documento arreglado y estructurado para ser presentable.
+
+---
+
+## 1. Carga de datos
+
+```{r libraries}
+library(tidyverse)
+library(recipes)    
+library(knitr)      
+library(caret)
+library(randomForest)
+library(gbm)
+library(ggcorrplot)
+library(scales)
+
+url <- "https://raw.githubusercontent.com/Acidrotaticam/video-game-sales-analysis/main/video_games_sales_ready.csv"
+df <- read_csv(url)
+
+na_summary <- df %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "NA_Count") %>%
+  filter(NA_Count > 0) %>%
+  arrange(desc(NA_Count))
+
+cat("Filas:", nrow(df), "| Columnas:", ncol(df), "\n")
+glimpse(df)
+na_summary
+```
+
+---
+
+## 3. Limpieza y Feature Engineering
+
+El dataset está incompleto y tiene variables que no voy a usar.
+Acá explico cada decisión que tomé:
+
+Las columnas de críticos/usuarios no se usaran en el modelado,
+no pueden ser controladas o elegidas por la empresa al crear el juego asi que
+no tiene sentido incluirlo en el modelo.
+
+```{r drop-cols}
+col_del <- c("Developer", "User_Count", "User_Score", "Critic_Score", "Critic_Count")
+df <- df %>% select(-one_of(col_del))
+```
+
+Agrupo las consolas en tres categorías: **Console**, **Portable** y **PC**.
+Esto reduce la dimensionalidad sin perder información relevante.
+
+```{r platform-category}
+portatiles <- c("DS", "PSP", "3DS", "PSV", "GB", "GBA")
+
+df <- df %>%
+  mutate(Platform_Category = fct_collapse(Platform,
+    Portable = portatiles,
+    PC       = "PC",
+    other_level = "Console"
+  ))
+
+df %>% count(Platform_Category, sort = TRUE)
+```
+
+Para variables categóricas, considero como la imputación más conservadora usar
+la **moda**.
+
+```{r impute-rating}
+moda_rating <- df %>%
+  filter(!is.na(Rating)) %>%
+  count(Rating) %>%
+  slice_max(n, n = 1) %>%
+  pull(Rating)
+
+cat("Moda:", moda_rating, "\n")
+
+df <- df %>%
+  mutate(Rating = if_else(is.na(Rating), moda_rating, Rating))
+
+cat("NAs restantes:", sum(is.na(df$Rating)), "\n")
+```
+
+>Las ventas siguen una distribución de ley de potencias (muy sesgada a la
+>derecha). Aplicar `log1p` la acerca a algo más simétrico, lo que ayuda tanto
+>a la visualización como a los modelos.
+
+```{r log-transform}
+df <- df %>%
+  mutate(Global_Sales_Log = log1p(Global_Sales))
+
+average_sales <- mean(df$Global_Sales_Log, na.rm = TRUE)
+```
+
+---
+
+## 4. Análisis Exploratorio (EDA) 
+
+### 4.1 Filtrado
+```{r eda-boxplot-raw, fig.width=5, fig.height=5}
+ggplot(df, aes(y = Global_Sales_Log)) +
+  geom_boxplot(fill = "seagreen", color = "black") +
+  labs(title = "Ventas Globales", y = "Global sales", x = "Total") +
+  theme_minimal()
+
+ggplot(df, aes(x = Platform_Category, y = Global_Sales_Log,
+               fill = Platform_Category)) +
+  geom_boxplot(show.legend = FALSE) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Ventas x plataforma", x = "Tipo", y = "Global sales") +
+  theme_minimal()
+```
+
+> Los datos no siguen una distribución normal (campana de Gauss) sino una
+> **ley de potencias**: pocos juegos venden muchísimo, y la gran mayoría vende
+> poco. Esto justifica el filtro de outliers que viene a continuación.
+
+---
+
+Uso el rango intercuartílico (IQR) para quedarme con la **"población general"**
+de juegos y reducir el sesgo que generan los outliers.
+
+```{r iqr-filter}
+desc_stats <- quantile(df$Global_Sales_Log, probs = c(0.25, 0.75), na.rm = TRUE)
+Q1   <- desc_stats["25%"]
+Q3   <- desc_stats["75%"]
+INTQ <- Q3 - Q1
+
+lower_bound <- Q1 - 1.5 * INTQ
+upper_bound <- Q3 + 1.5 * INTQ
+
+df_filter <- df %>%
+  filter(Global_Sales_Log >= lower_bound,
+         Global_Sales_Log <= upper_bound) %>%
+  drop_na()
+```
+
+```{r eda-boxplot, fig.width=5, fig.height=5}
+ggplot(df_filter, aes(y = Global_Sales_Log)) +
+  geom_boxplot(fill = "seagreen", color = "black") +
+  labs(title = "Ventas Globales", y = "Global Sales", x = "") +
+  theme_minimal()
+ggplot(df_filter, aes(x = Platform_Category, y = Global_Sales_Log,
+                          fill = Platform_Category)) +
+  geom_boxplot(show.legend = FALSE) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Ventas por plataforma", x = "Tipo",
+       y = "Global Sales") +
+  theme_minimal()
+```
+
+> **Observación:** En PC, cualquier juego con un éxito moderado ya supera el
+> límite superior, mientras que en consola la caja es mucho más alta. Esto
+> sugiere que el mercado de consolas tiene barreras de entrada más altas
+> (proceso de publicación más estricto), lo que filtra los títulos de ventas
+> casi nulas.
+
+---
+
+### 4.2 Categorías de ventas.
+
+Transformo las ventas continuas en **tres categorías ordinales** usando un umbral
+del ±30% respecto a la media (escala log). Es el margen de error que considero
+aceptable para distinguir hits de fracasos.
+
+```{r sales-category}
+low_thr  <- average_sales - 0.3 * average_sales
+high_thr <- average_sales + 0.3 * average_sales
+
+df_filter <- df_filter %>%
+  mutate(Sales_Category = cut(
+    Global_Sales_Log,
+    breaks = c(-Inf, low_thr, high_thr, Inf),
+    labels = c("Low Sales", "Moderated Sales", "High Sales")
+  ))
+
+df_filter %>%
+  count(Sales_Category)
+```
+
+
+
+```{r sales-cat-plots, fig.width=7, fig.height=4}
+conteo <- df_filter %>% count(Sales_Category)
+
+ggplot(conteo, aes(x = Sales_Category, y = n, fill = Sales_Category)) +
+  geom_col(show.legend = FALSE) +
+  scale_fill_manual(values = c("steelblue", "seagreen", "firebrick")) +
+  labs(title = "Cantidad de Juegos según sus ventas",
+       x = NULL, y = "Cantidad") +
+  theme_minimal()
+
+prop_genre <- df_filter %>%
+  count(Genre, Sales_Category) %>%
+  group_by(Genre) %>%
+  mutate(prop = n / sum(n))
+
+ggplot(prop_genre, aes(x = Genre, y = prop, fill = Sales_Category)) +
+  geom_col(position = "fill") +
+  scale_fill_viridis_d() +
+  scale_y_continuous(labels = scales::percent_format()) + 
+  labs(title = "Proporción de Ventas por Género",
+       x = NULL, y = "Proporción", fill = "Categoría") +
+  theme_minimal() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) 
+```
+
+> Esto deja en claro que estamos ante un **mercado difícil**: muy pocos
+> productos llegan a ser rentables. Además, la gran diferencia de volumen entre
+> categorías va a complicar el modelado (desbalance de clases).
+> Géneros como **Aventura** tienden a ser un fracaso relativo, mientras que
+> **Plataformas** es una apuesta más segura.
+
+---
+
+```{r region-analysis, fig.width=9, fig.height=8}
+regions <- c("Global_Sales", "NA_Sales", "EU_Sales", "JP_Sales", "Other_Sales")
+
+total_global <- sum(df_filter$Global_Sales, na.rm = TRUE)
+
+pct_genre <- df_filter %>%
+  group_by(Genre) %>%
+  summarise(across(all_of(regions), ~ sum(., na.rm = TRUE) / total_global * 100)) %>%
+  arrange(desc(Global_Sales))
+
+pct_long <- pct_genre %>%
+  pivot_longer(-Genre, names_to = "Region", values_to = "Pct")
+
+ggplot(pct_long, aes(x = reorder(Genre, -Pct), y = Pct, fill = Genre)) +
+  geom_col(show.legend = FALSE) +
+  scale_fill_viridis_d(option = "magma") +
+  facet_wrap(~ Region, scales = "free_y", ncol = 2) + 
+  labs(title = "Ventas por genero en cada región",
+       x = NULL, y = "% Ventas") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 8),
+        strip.text = element_text(face = "bold"))
+```
+
+> **Acción** y **Deportes** dominan tanto global como regionalmente. Sin
+> embargo, en **Japón** la distribución es distinta: géneros como Role-Playing
+> tienen mucho mayor peso. Esto confirma que las estrategias de marketing
+> deben ser regionales, no 
+
+```{r correlation-heatmap, fig.height=5, fig.width=5}
+cols_corr <- c("Year_of_Release", "NA_Sales", "EU_Sales",
+               "JP_Sales", "Other_Sales", "Global_Sales")
+
+corr_matrix <- df_filter %>%
+  select(all_of(cols_corr)) %>%
+  cor(use = "complete.obs")
+
+ggcorrplot(corr_matrix,
+           method   = "square",
+           type     = "lower",
+           lab      = TRUE,
+           lab_size = 3.5,
+           colors   = c("blue", "white", "red"),
+           title    = "Matriz de Correlación de Pearson") +
+  theme(plot.title = element_text(face = "bold", size = 13))
+```
+
+> La correlación **NA <-> Global** es aprox. 0.90, lo que indica que el mercado
+> norteamericano es un predictor casi perfecto del mercado global.
+> Para Random Forest esto es problemático: tener una variable tan dominante
+> puede sesgar la importancia de las demás features.
+> **Por eso, NA_Sales se excluye del set de entrenamiento junto con las demás
+> variables de ventas regionales.**
+
+---
+## 5. Top 10 ventas globales por región
+
+```{r top10, results='asis'}
+col_info <- c("Name", "Year_of_Release", "Platform", "Genre")
+
+for (reg in regions) {
+  cat("\n###", reg, "\n\n", sep = "")
+  
+  top10_data <- df %>%
+    select(all_of(c(col_info, reg))) %>%
+    arrange(desc(.data[[reg]])) %>%
+    slice_head(n = 10)
+  
+  print(knitr::kable(top10_data))
+  
+  cat("\n")
+}
+```
+
+## 6. Machine Learning
+
+### 6.1 PCA
+
+El PCA me sirve para entender la **estructura latente** del dataset, aunque
+no lo usaré directamente para los modelos de ML (no es ideal para variables
+categóricas codificadas).
+
+```{r pca-prep}
+
+cat_feat <- c("Platform", "Publisher", "Rating", "Genre", "Platform_Category")
+
+y_pca <- df_filter$Sales_Category
+
+X_pca_raw <- df_filter %>%
+  select(-Name, -Sales_Category, -Global_Sales, -Global_Sales_Log,
+         -NA_Sales, -EU_Sales, -JP_Sales, -Other_Sales)
+
+y_num <- as.numeric(y_pca)  # Low=1, Moderated=2, High=3
+
+for (col in cat_feat) {
+  means_map <- tapply(y_num, X_pca_raw[[col]], mean, na.rm = TRUE)
+  X_pca_raw[[col]] <- means_map[X_pca_raw[[col]]]
+  X_pca_raw[[col]] <- as.numeric(X_pca_raw[[col]])
+}
+
+X_scaled <- scale(X_pca_raw)
+
+cat("Dimensiones del set escalado:", dim(X_scaled), "\n")
+```
+
+#### Varianza explicada acumulada
+
+```{r pca-variance, fig.width=7, fig.height=4}
+pca_result <- prcomp(X_scaled, center = FALSE, scale. = FALSE)
+
+var_exp <- cumsum(pca_result$sdev^2 / sum(pca_result$sdev^2))
+
+pca_var_df <- tibble(
+  Componente = seq_along(var_exp),
+  Varianza_Acumulada = var_exp
+)
+
+ggplot(pca_var_df, aes(x = Componente, y = Varianza_Acumulada)) +
+  geom_line(linetype = "dashed", color = "grey") +
+  geom_point(color = "blue", size = 2.5) +
+  scale_y_continuous(labels = percent_format()) +
+  labs(title = "Varianza Explicada Acumulada",
+       x = "PC", y = "Varianza Acumulada") +
+  theme_minimal()
+```
+
+> El crecimiento casi lineal indica que **cada componente aporta información
+> nueva**: no hay variables completamente redundantes. Hay una covarianza
+> estable y estructurada. Sin embargo, como mencioné, PCA no es ideal para
+> el modelado con variables categóricas.
+
+```{r pca-loadings}
+pca_result <- prcomp(X_scaled, center = FALSE, scale. = FALSE)
+
+round(pca_result$rotation[, 1:6], 3)
+```
+  
+### 6.2 Preprocesamiento
+```{r ml-prep}
+library(recipes)
+set.seed(42)
+
+df_ml <- df_filter %>% 
+  mutate(across(where(is.character), as.factor))
+
+idx_train <- createDataPartition(df_ml$Sales_Category, p = 0.8, list = FALSE)
+train_data <- df_ml[idx_train, ]
+test_data  <- df_ml[-idx_train, ]
+
+receta_obj <- recipe(Sales_Category ~ ., data = train_data) %>%
+  step_rm(Name, Global_Sales, Global_Sales_Log, NA_Sales, EU_Sales, JP_Sales, 
+          Other_Sales) %>%
+  step_novel(all_nominal_predictors()) %>%
+  step_integer(all_nominal_predictors())
+
+
+receta_prep <- prep(receta_obj)
+X_train_final <- bake(receta_prep, new_data = train_data)
+X_test_final  <- bake(receta_prep, new_data = test_data)
+
+cat("Dimensiones:", dim(X_train_final))
+```
+
+### 6.3 Random Forest
+
+```{r rf-model, fig.width=9, fig.height=5}
+set.seed(42)
+
+rf_model <- randomForest(Sales_Category ~ ., 
+                         data = X_train_final, 
+                         importance = TRUE)
+
+y_pred_rf <- predict(rf_model, X_test_final)
+cm_rf <- confusionMatrix(y_pred_rf, X_test_final$Sales_Category)
+
+imp_df <- as.data.frame(importance(rf_model)) %>%
+  rownames_to_column("Variable") %>%
+  arrange(desc(MeanDecreaseGini))
+
+cm_rf
+```
+
+### 6.4 Gradient Boosting
+
+```{r gradient-boosting}
+set.seed(42)
+
+gb_model <- gbm(
+  formula            = Sales_Category ~ .,
+  data               = X_train_final,
+  distribution       = "multinomial",
+  n.trees            = 500,
+  interaction.depth  = 5,
+  shrinkage          = 0.01,
+  n.minobsinnode     = 10,
+  verbose            = FALSE
+)
+
+y_pred_gb_prob <- predict(gb_model, newdata = X_test_final, n.trees = 500, type = "response")
+y_pred_gb <- levels(X_train_final$Sales_Category)[apply(y_pred_gb_prob[,,1], 1, which.max)]
+y_pred_gb <- factor(y_pred_gb, levels = levels(X_test_final$Sales_Category))
+
+cm_gb <- confusionMatrix(y_pred_gb, X_test_final$Sales_Category)
+cm_gb
+```
+
+
+## 7. Conclusiones
+
+
+1) **Mercado muy concentrado:** Muy pocos juegos son rentables. La distribución
+   de ley de potencias dificulta enormemente la predicción de hits.
+
+2) **NA <-> Global (r = aprox. 0.90):** El mercado norteamericano predice casi
+   perfectamente el desempeño global. Japón es la excepción: tiene sus propios
+   patrones de consumo, donde géneros como RPG dominan sobre Acción/Deportes.
+
+3) **Desbalance de clases:** La clase mayoritaria ("Low Sales") sesga ambos
+   modelos.
+
+4) **PCA confirma el problema:** El solapamiento entre categorías en el espacio
+   PCA explica por qué los modelos tienen dificultades: no hay una frontera
+   de decisión clara y lineal.
+
+5) **Gradient Boosting aprende a predecir lo seguro:** Tiende a predecir
+   "Low Sales" porque es donde están casi todos los datos. Es una consecuencia
+   directa del desbalance.
+
