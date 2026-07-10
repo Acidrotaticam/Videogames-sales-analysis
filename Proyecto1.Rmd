@@ -56,6 +56,8 @@ library(gbm)
 library(ggcorrplot)
 library(scales)
 
+#test git
+
 url <- "https://raw.githubusercontent.com/Acidrotaticam/video-game-sales-analysis/main/video_games_sales_ready.csv"
 df <- read_csv(url)
 
